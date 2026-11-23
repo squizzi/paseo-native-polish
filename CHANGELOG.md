@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 · 2026-11-25
+
+- Animate messages queued in the composer. A message, attachment or track pill (diff stat, imported agent, parent agent) eases up as it is added, and queued items shift smoothly when another is added above or removed. When a queued message is sent, the new chat row rises from the pill's position instead of the generic entrance and skips the usual footer slide-down wait, so the send reads as the pill moving into the conversation. It uses the messages motion setting and respects Reduce Motion.
+
 ## 0.5.1 · 2026-11-25
 
 - Let the Explorer sidebar close again on Paseo 0.17. The close animation left the sidebar forced visible, so it stayed open after its button or shortcut was used.

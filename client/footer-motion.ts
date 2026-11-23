@@ -31,8 +31,9 @@ export function shouldAnimateFooterRise(
 export function resolveUserMessageEntranceDelayMs(input: {
   isUserMessage: boolean;
   footerSlideDownPx: number;
+  fromQueuedPill?: boolean;
 }): number {
-  if (!input.isUserMessage) return 0;
+  if (!input.isUserMessage || input.fromQueuedPill) return 0;
   if (!Number.isFinite(input.footerSlideDownPx) || input.footerSlideDownPx <= 1) return 0;
   return USER_MESSAGE_AFTER_FOOTER_SLIDE_DELAY_MS;
 }
@@ -275,6 +276,7 @@ export function shouldAllowFollowOutputRise(input: {
   suppressWidthReflowMotion: boolean;
   suppressDisclosureMotion: boolean;
   hasEnteringUserMessage: boolean;
+  hasEnteringRow: boolean;
   holdingPendingBottom: boolean;
   hasActiveTimelineRise: boolean;
   hasManualDisclosureCapture: boolean;
@@ -294,6 +296,7 @@ export function shouldAllowFollowOutputRise(input: {
   if (!input.suppressDisclosureMotion) return true;
   return (
     (input.hasEnteringUserMessage ||
+      input.hasEnteringRow ||
       (input.holdingPendingBottom && input.hasActiveTimelineRise)) &&
     !input.hasManualDisclosureCapture
   );
@@ -313,6 +316,7 @@ export interface ResolveChatHydrationQuietUntilInput {
   addedRowCount?: number;
   removedRowCount?: number;
   hasEnteringUserMessage?: boolean;
+  userMessageReconciled?: boolean;
   handoffSwapCommit?: boolean;
   completedFooterPending?: boolean;
   handoffTransition?: boolean;
@@ -331,8 +335,8 @@ export function resolveChatHydrationQuietUntil(
     ? Math.max(0, input.previousQuietUntil)
     : 0;
   if (
-    input.isFirstLiveUserTurn &&
-    !input.contextChanged &&
+    (input.isFirstLiveUserTurn ||
+      ((input.hasEnteringUserMessage || input.userMessageReconciled) && !input.contextChanged)) &&
     !input.conversationSwitched &&
     !input.isHistorySyncing
   ) {
@@ -351,6 +355,7 @@ export function resolveChatHydrationQuietUntil(
   const isBulkHistoryRehydration =
     !input.questionResolution &&
     !input.hasEnteringUserMessage &&
+    !input.userMessageReconciled &&
     !input.handoffSwapCommit &&
     (addedRowCount >= 2 || (addedRowCount >= 1 && removedRowCount >= 1));
 
@@ -395,6 +400,7 @@ export function resolveChatHydrationQuietUntil(
     !input.completedFooterPending &&
     !input.handoffTransition &&
     !input.hasEnteringUserMessage &&
+    !input.userMessageReconciled &&
     !input.suppressDisclosureMotion &&
     !input.hasManualDisclosureCapture;
 

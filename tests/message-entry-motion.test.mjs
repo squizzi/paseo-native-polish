@@ -30,6 +30,15 @@ test("the user message bubble keeps its scaled entrance", () => {
   ]);
 });
 
+test("a queued message added to the chat container eases up from its queued offset", () => {
+  const motion = messageEntranceMotion(true, { offsetY: 48 });
+  assert.deepEqual(motion.styles, { "transform-origin": "100% 0%" });
+  assert.deepEqual(motion.keyframes, [
+    { opacity: 0, transform: "translateY(48px) scale(.98)" },
+    { opacity: 1, transform: "translateY(0) scale(1)" },
+  ]);
+});
+
 test("a new live message queues an entrance when row and Working commit together", () => {
   assert.equal(shouldQueueMessageEntrance({ ...base, running: true, isNew: true }), true);
 });

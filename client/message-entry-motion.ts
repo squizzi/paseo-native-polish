@@ -25,11 +25,39 @@ const BUBBLE_KEYFRAMES: Array<Record<string, string | number>> = [
   { opacity: 1, transform: "translateY(0) scale(1)" },
 ];
 
-export function messageEntranceMotion(isUserMessage: boolean): MessageEntranceMotion {
-  if (!isUserMessage) return { styles: null, keyframes: RISE_KEYFRAMES };
+export interface MessageEntranceOptions {
+  offsetY?: number;
+}
+
+export function messageEntranceMotion(
+  isUserMessage: boolean,
+  options?: MessageEntranceOptions,
+): MessageEntranceMotion {
+  const customOffsetY =
+    options && Number.isFinite(options.offsetY) && options.offsetY! > 6
+      ? Math.round(options.offsetY!)
+      : null;
+  if (!isUserMessage) {
+    return {
+      styles: null,
+      keyframes:
+        customOffsetY !== null
+          ? [
+              { opacity: 0, transform: `translateY(${customOffsetY}px)` },
+              { opacity: 1, transform: "translateY(0)" },
+            ]
+          : RISE_KEYFRAMES,
+    };
+  }
   return {
     styles: { "transform-origin": "100% 0%" },
-    keyframes: BUBBLE_KEYFRAMES,
+    keyframes:
+      customOffsetY !== null
+        ? [
+            { opacity: 0, transform: `translateY(${customOffsetY}px) scale(.98)` },
+            { opacity: 1, transform: "translateY(0) scale(1)" },
+          ]
+        : BUBBLE_KEYFRAMES,
   };
 }
 

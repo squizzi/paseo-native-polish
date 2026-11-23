@@ -53,6 +53,14 @@ test("user message entrance waits for footerDetails slide-down before appearing"
     }),
     0,
   );
+  assert.equal(
+    resolveUserMessageEntranceDelayMs({
+      isUserMessage: true,
+      footerSlideDownPx: 48,
+      fromQueuedPill: true,
+    }),
+    0,
+  );
 });
 
 test("Worked footer entrance eases text in with the chat rise motion and expands row layout to ease elements below down", () => {
@@ -505,6 +513,15 @@ test("sending a user message while a Thinking panel height animation is active s
     true,
   );
 
+  // New thinking panel or tool row joining while another Thinking panel height animation is active still rises
+  assert.equal(
+    shouldAllowFollowOutputRise({
+      ...base,
+      hasEnteringRow: true,
+    }),
+    true,
+  );
+
   // Subsequent frames while holding pending bottom and active timeline rise stay active until host scroll lands
   assert.equal(
     shouldAllowFollowOutputRise({
@@ -523,6 +540,42 @@ test("sending a user message while a Thinking panel height animation is active s
       hasManualDisclosureCapture: true,
     }),
     false,
+  );
+});
+
+test("submitting a user message with photo/video attachments or canonical reconciliation does not arm hydration quiet window", () => {
+  const now = 20_000;
+  assert.equal(
+    resolveChatHydrationQuietUntil({
+      now,
+      previousQuietUntil: now + 500,
+      hasPreviousChatState: true,
+      wasVisibleLastPass: true,
+      contextChanged: false,
+      conversationSwitched: false,
+      firstHistoryPopulation: false,
+      isFirstLiveUserTurn: false,
+      addedRowCount: 1,
+      removedRowCount: 0,
+      hasEnteringUserMessage: true,
+    }),
+    0,
+  );
+  assert.equal(
+    resolveChatHydrationQuietUntil({
+      now,
+      previousQuietUntil: 0,
+      hasPreviousChatState: true,
+      wasVisibleLastPass: true,
+      contextChanged: false,
+      conversationSwitched: false,
+      firstHistoryPopulation: false,
+      isFirstLiveUserTurn: false,
+      addedRowCount: 1,
+      removedRowCount: 1,
+      userMessageReconciled: true,
+    }),
+    0,
   );
 });
 
