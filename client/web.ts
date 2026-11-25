@@ -57,6 +57,7 @@ interface Style {
 }
 interface Animation {
   cancel(): void; finished: Promise<unknown>;
+  currentTime?: number | null;
   /** CSS animations only. */
   animationName?: string;
   effect?: { target?: Element | null; getKeyframes?(): Record<string, unknown>[]; getComputedTiming?(): { progress?: number | null } } | null;
@@ -69,7 +70,7 @@ interface TextRange {
   getClientRects(): ArrayLike<Rect>;
 }
 interface Element {
-  nodeType: number; parentElement: Element | null; nextElementSibling: Element | null; children: ArrayLike<Element>;
+  nodeType: number; parentElement: Element | null; previousElementSibling: Element | null; nextElementSibling: Element | null; children: ArrayLike<Element>;
   style: Style; isConnected: boolean; textContent: string | null;
   complete?: boolean;
   scrollTop: number; scrollLeft: number; scrollHeight: number; clientWidth: number; clientHeight: number;
@@ -109,6 +110,7 @@ declare const document: {
 };
 declare const window: {
   innerWidth: number; innerHeight: number;
+  CSS?: { supports(property: string, value: string): boolean };
   getComputedStyle(element: Element): Style;
   matchMedia(query: string): Media;
   requestAnimationFrame(callback: (timestamp: number) => void): number;
@@ -1163,31 +1165,39 @@ function installWebMotion(): () => void {
     reflowQuietUntil: number;
     textSignature: string;
     lastUserEntranceAt: number;
-    lastUserEntranceDelayMs: number;
-    lastUserEntranceOffsetY: number;
+    userEntranceRows: Map<string, { row: Element; text: string }>;
   }
   interface StreamRowState { id: string; index: number; text: string }
-  interface ContentRise { start(distance: number): void; prepare(distance: number): void; cancel(): void; getOffset(): number }
+  interface ContentRise { start(distance: number): void; prepare(distance: number): void; cancel(): void; getOffset(row?: Element): number }
   interface ChatHeightAnimationToken { element: Element }
   interface ComposerPillState {
-    key: string;
     kind: 'queued' | 'attachment' | 'track';
     element: Element;
     box: Rect;
     text: string;
   }
-  interface ComposerPillExit {
-    paneKey: string;
-    kind: 'queued' | 'attachment';
+  interface QueuedPillExit {
+    chat: Element;
+    contextKey: string;
     box: Rect;
     text: string;
     at: number;
   }
   const chats = new WeakMap<Element, ChatState>();
+  const userEntranceAnimations = new WeakMap<Element, {
+    animation: Animation;
+    delayMs: number;
+    durationMs: number;
+    offsetY?: number;
+  }>();
   const chatQuestions = new WeakMap<Element, { contextKey: string; present: boolean; resolutionUntil: number; answerUntil: number; submitUntil: number; localAnswerRowId: string | null }>();
   let visibleChats = new Set<Element>();
-  let composerPills = new Map<Element, Map<string, ComposerPillState>>();
-  const recentComposerPillExits: ComposerPillExit[] = [];
+  let composerPills = new Map<Element, {
+    contextKey: string;
+    chat: Element | null;
+    pills: Map<string | Element, ComposerPillState>;
+  }>();
+  const recentQueuedPillExits: QueuedPillExit[] = [];
   const hydrationTimers = new Map<Element, number>();
   const seenWorkedFooterNodes = new WeakSet<Element>();
   const chatDisclosureQuietUntil = new WeakMap<Element, number>();
@@ -2296,14 +2306,53 @@ function installWebMotion(): () => void {
     toolGroupItems = nextGroupItems;
   }
   function createContentRise(element: Element, clipOverflow = false): ContentRise {
+    const directContent = clipOverflow && Boolean(element.parentElement?.matches(CHAT));
+    const directOffset = '--native-polish-direct-timeline-y';
+    const directOwners = new Map<Element, () => void>();
+    let writtenDirectOffset = '';
     let offset = 0;
     let animationFrame = 0;
     let lastFrameTime: number | null = null;
     let restoreParentClip: (() => void) | null = null;
     let previousTransform: { value: string; priority: string } | undefined;
     let writtenTransform: string | undefined;
-    const applyOffset = (next: number) => {
-      offset = next;
+    const syncDirectOwners = () => {
+      if (!window.CSS?.supports('overflow', 'clip') || !window.CSS.supports('translate', '0 1px')) return false;
+      if (!writtenDirectOffset && element.style.getPropertyValue(directOffset)) return false;
+      // Some hosts mount rows directly in the scroll content. Moving that
+      // wrapper extends scrollHeight, so clip it and move only row owners.
+      for (const [owner, restore] of directOwners) {
+        if (owner.parentElement === element) continue;
+        restore();
+        directOwners.delete(owner);
+      }
+      const children = element.children;
+      for (let i = children.length - 1; i >= Math.max(0, children.length - 48); i--) {
+        const child = children[i];
+        if (directOwners.has(child) || child.closest('[data-native-polish-ghost]')) continue;
+        if (!child.matches(HISTORY_ROW) && !child.querySelector(`:scope > ${HISTORY_ROW}[data-index]`)) continue;
+        const translate = window.getComputedStyle(child).getPropertyValue('translate');
+        if (translate && translate !== 'none') continue;
+        directOwners.set(child, temporaryStyles(child, { translate: `0 var(${directOffset}, 0px)` }));
+      }
+      return directOwners.size > 0;
+    };
+    const applyDirectOffset = (next: number) => {
+      if (next !== 0) {
+        restoreParentClip ??= temporaryStyles(element, { 'overflow-y': 'clip' });
+        writtenDirectOffset = `${next}px`;
+        element.style.setProperty(directOffset, writtenDirectOffset);
+        return;
+      }
+      for (const restore of directOwners.values()) restore();
+      directOwners.clear();
+      if (writtenDirectOffset && element.style.getPropertyValue(directOffset) === writtenDirectOffset &&
+          element.style.getPropertyPriority(directOffset) === '') element.style.removeProperty(directOffset);
+      writtenDirectOffset = '';
+      restoreParentClip?.();
+      restoreParentClip = null;
+    };
+    const applyTransformOffset = (next: number) => {
       const value = element.style.getPropertyValue('transform');
       const priority = element.style.getPropertyPriority('transform');
       const ownsTransform = value === writtenTransform && priority === '';
@@ -2331,6 +2380,11 @@ function installWebMotion(): () => void {
         element.style.setProperty('transform', `translateY(${next}px)`);
         writtenTransform = element.style.getPropertyValue('transform');
       }
+    };
+    const applyOffset = (next: number) => {
+      offset = next;
+      if (directContent) applyDirectOffset(next);
+      else applyTransformOffset(next);
       if (!element.isConnected) return;
       if (toolDetailReveals.size > 0) {
         for (const reveal of Array.from(toolDetailReveals)) {
@@ -2363,13 +2417,17 @@ function installWebMotion(): () => void {
       start(distance) {
         // Retarget the running decay instead of restarting a fixed-duration
         // easing for every line. This is the reference stream's chunked feel.
-        if (!element.isConnected || Math.abs(distance) <= .5 || !canAnimate() || !getPreferences().messages) return;
+        if (!element.isConnected || !canAnimate() || !getPreferences().messages) return;
+        if (directContent && (Math.abs(distance) > .5 || offset !== 0) && !syncDirectOwners()) { rise.cancel(); return; }
+        if (Math.abs(distance) <= .5) return;
         contentRises.add(rise);
         applyOffset(offset + distance);
         if (!animationFrame) animationFrame = window.requestAnimationFrame(step);
       },
       prepare(distance) {
-        if (!element.isConnected || Math.abs(distance) <= .5 || !canAnimate() || !getPreferences().messages) return;
+        if (!element.isConnected || !canAnimate() || !getPreferences().messages) return;
+        if (directContent && (Math.abs(distance) > .5 || offset !== 0) && !syncDirectOwners()) { rise.cancel(); return; }
+        if (Math.abs(distance) <= .5) return;
         // The host follow-output frame is already queued when the mutation is
         // observed. Hold the inverse intact through that frame when starting
         // from rest, or accumulate onto the already-running decay without
@@ -2388,7 +2446,10 @@ function installWebMotion(): () => void {
         applyOffset(0);
         contentRises.delete(rise);
       },
-      getOffset() { return offset; },
+      getOffset(row) {
+        if (directContent && row && !directOwners.has(row) && !(row.parentElement && directOwners.has(row.parentElement))) return 0;
+        return offset;
+      },
     };
     return rise;
   }
@@ -2401,7 +2462,13 @@ function installWebMotion(): () => void {
     return created;
   }
   function timelineFor(chat: Element, rows: Element[]): Element | null {
-    return chat.querySelector(CHAT_TIMELINE) ?? rows[0]?.parentElement ?? null;
+    const tagged = chat.querySelector(CHAT_TIMELINE);
+    if (tagged) return tagged;
+    const content = firstBoxChild(chat);
+    // A virtualized history block and mounted tail rows can share the scroll
+    // content. The first history row alone would select only that block.
+    if (content?.parentElement === chat && content.querySelector(`:scope > ${HISTORY_ROW}`)) return content;
+    return rows[0]?.parentElement ?? null;
   }
   function footerFor(chat: Element): Element | null {
     const timeline = chat.querySelector(CHAT_TIMELINE);
@@ -2938,8 +3005,7 @@ function installWebMotion(): () => void {
   function userMessageSignature(row: Element, counts: Map<string, number>): string | null {
     const userMsg = row.querySelector(USER_MESSAGE);
     if (!userMsg) return null;
-    const textEl = userMsg.querySelector('[data-message-text="true"]') ?? userMsg;
-    const normalized = (textEl.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const normalized = userRowText(row) ?? normalizedText(userMsg);
     const count = counts.get(normalized) ?? 0;
     counts.set(normalized, count + 1);
     return `user:${normalized}#${count}`;
@@ -3204,14 +3270,22 @@ function installWebMotion(): () => void {
       }
     }
   }
-  function enterMessage(row: Element, chat: Element, isUserMessage: boolean, delayMs: number, followsQuestion: boolean, timelineRise: ContentRise | null, footerRise: ContentRise | null, options: { offsetY?: number; durationMs?: number } = {}) {
+  function enterMessage(row: Element, chat: Element, isUserMessage: boolean, delayMs: number, followsQuestion: boolean, timelineRise: ContentRise | null, footerRise: ContentRise | null, options: { offsetY?: number; durationMs?: number; currentTime?: number } = {}) {
     const enter = () => {
       const motion = messageEntranceMotion(
         isUserMessage,
         options.offsetY !== undefined ? { offsetY: options.offsetY } : undefined,
       );
       const restore = motion.styles ? temporaryStyles(row, motion.styles) : undefined;
-      animate(row, motion.keyframes, restore, delayMs, options.durationMs ?? 320);
+      const durationMs = options.durationMs ?? 320;
+      const animation = animate(row, motion.keyframes, () => {
+        restore?.();
+        userEntranceAnimations.delete(row);
+      }, delayMs, durationMs);
+      if (animation && isUserMessage) {
+        if (options.currentTime !== undefined) animation.currentTime = options.currentTime;
+        userEntranceAnimations.set(row, { animation, delayMs, durationMs, offsetY: options.offsetY });
+      }
     };
     const moving = () => Math.max(Math.abs(timelineRise?.getOffset() ?? 0), Math.abs(footerRise?.getOffset() ?? 0)) > 2;
     if (!followsQuestion || (!moving() && !chat.querySelector('[data-testid="question-form-card"]'))) {
@@ -3254,81 +3328,84 @@ function installWebMotion(): () => void {
     active.set(row, stop);
     frame = window.requestAnimationFrame(step);
   }
-  function paneKeyForElement(el: Element): string {
-    return el.closest(PANE)?.getAttribute('data-testid') ?? 'root';
-  }
+  const COMPOSER_INPUT = '[data-testid="message-input-root"]';
   function inComposerArea(target: Element | null): boolean {
     if (!target) return false;
-    if (target.closest('[data-testid="message-input-root"], [data-testid="composer-fullscreen"]')) return true;
+    if (target.closest(COMPOSER_INPUT + ', [data-testid="composer-fullscreen"]')) return true;
     for (let cursor: Element | null = target; cursor && cursor !== document.body; cursor = cursor.parentElement) {
       if (cursor.matches(PANE) || cursor.matches(CHAT)) return false;
-      for (const child of Array.from(cursor.children)) {
-        if (child.getAttribute('data-testid') === 'message-input-root') return true;
-      }
+      if (cursor.querySelector(':scope > ' + COMPOSER_INPUT + ', :scope > * > ' + COMPOSER_INPUT)) return true;
     }
     return false;
   }
-  function updateComposerPills(allow: boolean) {
+  const normalizedText = (el: Element) => (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+  function queuedPillText(pill: Element): string | null {
+    // Paseo's queue row has a text node wrapper followed by Edit and Send
+    // buttons. Their accessible names are translated and have no test IDs.
+    if (pill.children.length !== 2) return null;
+    const [text, actions] = Array.from(pill.children);
+    if (text.children.length || actions.children.length !== 2) return null;
+    const buttons = Array.from(actions.children);
+    if (!buttons.every(button => button.matches('button[aria-label], [role="button"][aria-label]'))) return null;
+    return normalizedText(text);
+  }
+  function userRowText(row: Element): string | null {
+    const message = row.querySelector(USER_MESSAGE);
+    if (!message) return null;
+    const markedText = message.querySelector('[data-message-text="true"]');
+    if (markedText) return normalizedText(markedText);
+    const trailing = message.querySelector('[data-testid="user-message-trailing-row"]');
+    // The text is the final bubble child, after any attachment previews.
+    const bubble = trailing?.parentElement?.children[0];
+    const text = bubble?.children[bubble.children.length - 1];
+    if (text && bubble !== trailing && !text.children.length) return normalizedText(text);
+    return message.children.length === 0 ? normalizedText(message) : null;
+  }
+  function updateComposerPills(allow: boolean, activeChats: Element[]) {
     const now = Date.now();
-    for (let i = recentComposerPillExits.length - 1; i >= 0; i--) {
-      if (now - recentComposerPillExits[i].at > 600) {
-        recentComposerPillExits.splice(i, 1);
+    for (let i = recentQueuedPillExits.length - 1; i >= 0; i--) {
+      const exit = recentQueuedPillExits[i];
+      if (now - exit.at >= 1000 || !activeChats.includes(exit.chat) || exit.contextKey !== chatContextKey(exit.chat)) {
+        recentQueuedPillExits.splice(i, 1);
       }
     }
-    const nextMap = new Map<Element, Map<string, ComposerPillState>>();
-    const inputRoots = live('[data-testid="message-input-root"]');
+    const nextMap: typeof composerPills = new Map();
+    const inputRoots = live(COMPOSER_INPUT);
     for (const inputRoot of inputRoots) {
-      const paneKey = paneKeyForElement(inputRoot);
-      const inputArea = inputRoot.parentElement;
-      const old = composerPills.get(inputRoot);
-      const current = new Map<string, ComposerPillState>();
-      const queuedCounts = new Map<string, number>();
+      const pane = inputRoot.closest(PANE);
+      const matchingChats = activeChats.filter(chat => chat.closest(PANE) === pane);
+      const chat = matchingChats.length === 1 ? matchingChats[0] : null;
+      const contextKey = chat ? chatContextKey(chat) : chatContextKey(inputRoot);
+      const previous = composerPills.get(inputRoot);
+      const old = previous?.chat === chat && previous.contextKey === contextKey ? previous.pills : undefined;
+      const current = new Map<string | Element, ComposerPillState>();
+      const inputContainer = inputRoot.parentElement;
       const attachCounts = new Map<string, number>();
-      if (inputArea) {
+      if (inputContainer) {
         for (const trackPill of all(
-          inputArea,
+          inputContainer,
           '[data-testid="composer-diff-stat-pill"], [data-testid="composer-import-agent-pill"], [data-testid="composer-parent-agent-pill"]',
         ).filter((el) => visible(el) && el.getAttribute('data-native-polish-ghost') === null)) {
           const testId = trackPill.getAttribute('data-testid') ?? '';
           if (!testId) continue;
           const key = `track:${testId}`;
           current.set(key, {
-            key,
             kind: 'track',
             element: trackPill,
             box: rect(trackPill),
             text: (trackPill.textContent ?? '').replace(/\s+/g, ' ').trim(),
           });
         }
-        for (const child of Array.from(inputArea.children)) {
-          if (child === inputRoot || child.getAttribute('data-native-polish-ghost') !== null) continue;
-          if (
-            child.matches(
-              '[data-testid="composer-diff-stat-pill"], [data-testid="composer-import-agent-pill"], [data-testid="composer-parent-agent-pill"], [data-testid="composer-autocomplete-popover"]',
-            ) ||
-            child.querySelector(
-              '[data-testid="composer-diff-stat-pill"], [data-testid="composer-import-agent-pill"], [data-testid="composer-parent-agent-pill"]',
-            )
-          ) {
-            continue;
-          }
-          if (window.getComputedStyle(child).getPropertyValue('position') === 'absolute') continue;
-          for (const pill of Array.from(child.children).filter(
-            (el) => visible(el) && el.getAttribute('data-native-polish-ghost') === null,
-          )) {
-            const text = (pill.textContent ?? '').replace(/\s+/g, ' ').trim();
-            const mediaCount = pill.querySelectorAll('img, svg').length;
-            const sig = `${text}|${mediaCount}`;
-            const occ = queuedCounts.get(sig) ?? 0;
-            queuedCounts.set(sig, occ + 1);
-            const key = `queued:${sig}#${occ}`;
-            current.set(key, {
-              key,
-              kind: 'queued',
-              element: pill,
-              box: rect(pill),
-              text,
-            });
+        // The queue track can sit beside the input root or beside its wrapper.
+        for (const anchor of [inputRoot, inputContainer]) {
+          if (anchor === pane || anchor.parentElement === document.body) continue;
+          let track = anchor.previousElementSibling;
+          for (let siblings = 0; track && siblings < 4; siblings++, track = track.previousElementSibling) {
+            for (const pill of Array.from(track.children)) {
+              const text = queuedPillText(pill);
+              if (text === null || !visible(pill) || pill.closest('[data-native-polish-ghost]')) continue;
+              current.set(pill, { kind: 'queued', element: pill, box: rect(pill), text });
+            }
           }
         }
       }
@@ -3345,7 +3422,6 @@ function installWebMotion(): () => void {
           attachCounts.set(sig, occ + 1);
           const key = `attachment:${sig}#${occ}`;
           current.set(key, {
-            key,
             kind: 'attachment',
             element: pill,
             box: rect(pill),
@@ -3353,19 +3429,15 @@ function installWebMotion(): () => void {
           });
         }
       }
-      nextMap.set(inputRoot, current);
+      nextMap.set(inputRoot, { contextKey, chat, pills: current });
       if (!old) continue;
       for (const [key, prev] of old) {
-        if (!current.has(key) && (prev.kind === 'queued' || prev.kind === 'attachment')) {
-          recentComposerPillExits.push({
-            paneKey,
-            kind: prev.kind,
-            box: prev.box,
-            text: prev.text,
-            at: now,
-          });
+        if (chat && prev.kind === 'queued' && !current.has(key) && !prev.element.isConnected &&
+            prev.text && canAnimate() && getPreferences().messages && now >= quietUntil) {
+          recentQueuedPillExits.push({ chat, contextKey, box: prev.box, text: prev.text, at: now });
         }
       }
+      if (recentQueuedPillExits.length > 24) recentQueuedPillExits.splice(0, recentQueuedPillExits.length - 24);
       const motionAllowed =
         allow && (getPreferences().messages || getPreferences().controls) && now >= quietUntil;
       if (!motionAllowed) continue;
@@ -3429,8 +3501,8 @@ function installWebMotion(): () => void {
     composerPills = nextMap;
   }
   function updateMessages(allow: boolean) {
-    updateComposerPills(allow);
     const activeChats = live(CHAT);
+    updateComposerPills(allow, activeChats);
     const previousVisibleChats = visibleChats;
     visibleChats = new Set(activeChats);
     for (const prevChat of previousVisibleChats) {
@@ -3440,6 +3512,7 @@ function installWebMotion(): () => void {
     }
     const chatHydrationUntil = new Map<Element, number>();
     const chatTextSignatures = new Map<Element, string>();
+    const queuedRowEntrances = new Map<Element, QueuedPillExit>();
     const now = Date.now();
     for (const chat of activeChats) {
       const old = chats.get(chat);
@@ -3509,6 +3582,26 @@ function installWebMotion(): () => void {
       const hasStreamDom = Boolean(chat.querySelector('[data-testid="native-polish-streaming-assistant"]'));
       const handoffActive = Boolean(!hasStreamDom && (old?.stream || (old?.handoff && old.handoff.expires > now)));
       const isHistorySyncing = isChatHistorySyncing(chat);
+      let queuedHandoff = false;
+      // An optimistic send can arrive with the previous turn's footer or
+      // renderer swap. Only a matching user row at the tail proves a send.
+      if (old && wasVisibleLastPass && !conversationSwitched && !isHistorySyncing &&
+          now >= quietUntil && addedRowCount > 0 && addedRowCount <= 3 && removedRowCount <= 1 &&
+          recentQueuedPillExits.some(exit => exit.chat === chat)) {
+        const lastOldRow = rows.findLastIndex(row => old.rowIds.has(row.getAttribute('data-history-row-id') ?? ''));
+        for (const row of rows.slice(lastOldRow + 1)) {
+          const id = row.getAttribute('data-history-row-id') ?? '';
+          if (!id || old.seen.has(id)) continue;
+          const text = userRowText(row);
+          const index = text ? recentQueuedPillExits.findIndex(exit => exit.chat === chat && exit.text === text) : -1;
+          if (index < 0) continue;
+          const [exit] = recentQueuedPillExits.splice(index, 1);
+          if (allow && getPreferences().messages) {
+            queuedRowEntrances.set(row, exit);
+            queuedHandoff = true;
+          }
+        }
+      }
       const hasNewUserMessageRow = rows.some((row) => {
         const id = row.getAttribute('data-history-row-id') ?? '';
         return Boolean(id && !old?.seen.has(id) && row.querySelector(USER_MESSAGE));
@@ -3553,7 +3646,7 @@ function installWebMotion(): () => void {
         questionResolution,
         addedRowCount,
         removedRowCount,
-        hasEnteringUserMessage: prelimEnteringUserMessage,
+        hasEnteringUserMessage: prelimEnteringUserMessage || queuedHandoff,
         userMessageReconciled,
         handoffSwapCommit: handoffActive,
         completedFooterPending: Boolean(old && !running && now < old.completedFooterPendingUntil),
@@ -3611,8 +3704,7 @@ function installWebMotion(): () => void {
         old.reflowQuietUntil = 0;
         old.textSignature = textSignature;
         old.lastUserEntranceAt = 0;
-        old.lastUserEntranceDelayMs = 0;
-        old.lastUserEntranceOffsetY = 0;
+        old.userEntranceRows.clear();
       } else if (old) {
         old.hydrationQuietUntil = hydrationQuietUntil;
         if (now < hydrationQuietUntil) {
@@ -3665,16 +3757,38 @@ function installWebMotion(): () => void {
         ? Array.from(old.rowIds).filter((id) => !currentIds.has(id)).length
         : 0;
       const hadRemovedRowId = removedRowCount > 0;
-      const userEntranceElapsed =
-        old && old.lastUserEntranceAt > 0 ? now - old.lastUserEntranceAt : Infinity;
-      const replayingInterruptedUserEntrance = Boolean(
-        old &&
-          hadRemovedRowId &&
-          addedRowCount === 1 &&
-          removedRowCount === 1 &&
-          userEntranceElapsed >= 0 &&
-          userEntranceElapsed < old.lastUserEntranceDelayMs + 300,
-      );
+      const hydrationQuietUntil = chatHydrationUntil.get(chat) ?? old?.hydrationQuietUntil ?? 0;
+      const suppressHydrationMotion = Date.now() < hydrationQuietUntil;
+      const userEntranceRows = old?.userEntranceRows ?? new Map<string, { row: Element; text: string }>();
+      // A confirmed message can replace its optimistic row and change its
+      // timestamp. Carry over progress only when the actual message matches.
+      for (const [oldId, entry] of userEntranceRows) {
+        if (entry.row.isConnected && entry.row.getAttribute('data-history-row-id') === oldId) continue;
+        const matchingRows = rows.filter(row => {
+          const id = row.getAttribute('data-history-row-id');
+          if (!id || queuedRowEntrances.has(row)) return false;
+          if (id === oldId) return true;
+          return !currentIds.has(oldId) && removedRowCount === 1 && addedRowCount <= 3 &&
+            !old?.rowIds.has(id) && !seen.has(id) && userRowText(row) === entry.text;
+        });
+        const row = matchingRows.length === 1 ? matchingRows[0] : null;
+        const id = row?.getAttribute('data-history-row-id');
+        const motion = userEntranceAnimations.get(entry.row);
+        const currentTime = motion?.animation.currentTime;
+        userEntranceRows.delete(oldId);
+        if (entry.row !== row) active.get(entry.row)?.();
+        if (!row || !id) continue;
+        seen.add(id);
+        candidates.delete(id);
+        userEntranceRows.set(id, { ...entry, row });
+        if (entry.row !== row && motion && typeof currentTime === 'number' &&
+            currentTime < motion.delayMs + motion.durationMs &&
+            allow && !suppressHydrationMotion && now >= quietUntil && getPreferences().messages && visible(row)) {
+          enterMessage(row, chat, true, motion.delayMs, false, null, null, {
+            offsetY: motion.offsetY, durationMs: motion.durationMs, currentTime,
+          });
+        }
+      }
       const userSigCounts = new Map<string, number>();
       for (const row of rows) {
         const id = row.getAttribute('data-history-row-id') ?? '';
@@ -3684,8 +3798,8 @@ function installWebMotion(): () => void {
           id &&
           !seen.has(id) &&
           hadRemovedRowId &&
-          seenUserMessages.has(sig) &&
-          !replayingInterruptedUserEntrance
+          !queuedRowEntrances.has(row) &&
+          seenUserMessages.has(sig)
         ) {
           seen.add(id);
         }
@@ -3700,8 +3814,6 @@ function installWebMotion(): () => void {
           rows[0]?.querySelector(USER_MESSAGE) &&
           !rows.some((row) => Boolean(row.querySelector('[data-testid="assistant-message"]'))),
       );
-      const hydrationQuietUntil = chatHydrationUntil.get(chat) ?? old?.hydrationQuietUntil ?? 0;
-      const suppressHydrationMotion = Date.now() < hydrationQuietUntil;
       const localQuestion = chatQuestions.get(chat);
       const localAnswerRowId = localQuestion && Date.now() < localQuestion.submitUntil ? localQuestion.localAnswerRowId : null;
       if (suppressHydrationMotion) for (const id of candidates) if (id !== localAnswerRowId) candidates.delete(id);
@@ -4012,22 +4124,11 @@ function installWebMotion(): () => void {
           : 0;
       const footerSlideDownPx =
         old && old.maxScrollTop <= 0.5 ? Math.max(0, footerMovedDownPx) : 0;
-      const paneKey = paneKeyForElement(chat);
-      let matchingQueuedExit: ComposerPillExit | null = null;
-      if (hasEnteringUserMessage) {
-        const exitIndex = recentComposerPillExits.findIndex(
-          (exit) => exit.paneKey === paneKey && exit.kind === 'queued' && now - exit.at < 450,
-        );
-        if (exitIndex >= 0) {
-          matchingQueuedExit = recentComposerPillExits.splice(exitIndex, 1)[0];
-        }
-      }
       let lastUserEntranceAt = old?.lastUserEntranceAt ?? 0;
-      let lastUserEntranceDelayMs = old?.lastUserEntranceDelayMs ?? 0;
-      let lastUserEntranceOffsetY = old?.lastUserEntranceOffsetY ?? 0;
       for (const { row, isUserMessage } of pendingRowEntrances) {
-        const fromQueuedPill = isUserMessage && Boolean(matchingQueuedExit);
-        let delayMs = resolveUserMessageEntranceDelayMs({
+        const matchingQueuedExit = queuedRowEntrances.get(row);
+        const fromQueuedPill = Boolean(matchingQueuedExit);
+        const delayMs = resolveUserMessageEntranceDelayMs({
           isUserMessage,
           footerSlideDownPx,
           fromQueuedPill,
@@ -4035,20 +4136,11 @@ function installWebMotion(): () => void {
         const question = chatQuestions.get(chat);
         const followsQuestion = Boolean(isUserMessage && question && Date.now() < question.answerUntil);
         if (followsQuestion && question) question.answerUntil = 0;
-        let durationMs = 320;
         let offsetY: number | undefined;
-        if (isUserMessage && replayingInterruptedUserEntrance && old) {
-          const elapsed = Math.max(0, now - old.lastUserEntranceAt);
-          delayMs = Math.max(0, old.lastUserEntranceDelayMs - elapsed);
-          const activeElapsed = Math.max(0, elapsed - old.lastUserEntranceDelayMs);
-          durationMs = Math.max(120, 320 - activeElapsed);
-          if (old.lastUserEntranceOffsetY > 6) {
-            const progress = Math.min(0.85, activeElapsed / 320);
-            offsetY = Math.max(6, Math.round(old.lastUserEntranceOffsetY * (1 - progress)));
-          }
-        } else if (fromQueuedPill && matchingQueuedExit) {
+        if (matchingQueuedExit) {
           const rowBox = rect(row);
-          const rawDeltaY = matchingQueuedExit.box.top - rowBox.top;
+          // Follow-output may move the viewport before the first paint.
+          const rawDeltaY = matchingQueuedExit.box.top - rowBox.top + compensatedScrollTop - currentScrollTop;
           offsetY = Math.max(
             20,
             Math.min(
@@ -4057,21 +4149,23 @@ function installWebMotion(): () => void {
             ),
           );
         }
-        if (isUserMessage && !replayingInterruptedUserEntrance) {
+        if (isUserMessage) {
           lastUserEntranceAt = now;
-          lastUserEntranceDelayMs = delayMs;
-          lastUserEntranceOffsetY = offsetY ?? 6;
+          const id = row.getAttribute('data-history-row-id');
+          const text = userRowText(row);
+          if (id && text) userEntranceRows.set(id, { row, text });
         }
-        enterMessage(row, chat, isUserMessage, delayMs, followsQuestion, timelineRise, footerRise, { offsetY, durationMs });
+        enterMessage(row, chat, isUserMessage, delayMs, followsQuestion, timelineRise, footerRise, { offsetY });
       }
       const nextRowTops = new Map<string, number>();
-      const timelineOffsetNow = timelineRise?.getOffset() ?? 0;
       const pendingScrollAdjust = compensatedScrollTop - currentScrollTop;
       const enteringRowSet = new Set(pendingRowEntrances.map((item) => item.row));
       for (const row of rows) {
         const id = row.getAttribute('data-history-row-id') ?? '';
-        if (!id || !visible(row)) continue;
-        const restingTop = rect(row).top - timelineOffsetNow - pendingScrollAdjust;
+        // A translated or scaled row's visual bounds cannot be a baseline.
+        // Seed a new resting position only after its own motion has ended.
+        if (!id || active.has(row) || enteringRowSet.has(row) || !visible(row)) continue;
+        const restingTop = rect(row).top - (timelineRise?.getOffset(row) ?? 0) - pendingScrollAdjust;
         nextRowTops.set(id, restingTop);
         if (
           allow &&
@@ -4082,8 +4176,6 @@ function installWebMotion(): () => void {
           // translate would fight their exit copies and host scroll.
           !suppressDisclosureMotion &&
           !hasManualDisclosureCapture &&
-          !enteringRowSet.has(row) &&
-          !active.has(row) &&
           Date.now() >= quietUntil &&
           getPreferences().messages
         ) {
@@ -4095,8 +4187,8 @@ function installWebMotion(): () => void {
               animate(
                 row,
                 [
-                  { translate: `0 ${Math.round(residualDy)}px` },
-                  { translate: '0 0' },
+                  { translate: `0 ${Math.round(residualDy)}px`, composite: 'add' },
+                  { translate: '0 0', composite: 'add' },
                 ],
                 undefined,
                 0,
@@ -4128,9 +4220,10 @@ function installWebMotion(): () => void {
       while (seenUserMessages.size > 1000) seenUserMessages.delete(seenUserMessages.values().next().value!);
       while (seenCompactions.size > 500) seenCompactions.delete(seenCompactions.values().next().value!);
       while (seenWorkedFooters.size > 1000) seenWorkedFooters.delete(seenWorkedFooters.values().next().value!);
+      while (userEntranceRows.size > 24) userEntranceRows.delete(userEntranceRows.keys().next().value!);
       for (const id of candidates) if (!atBottom || !currentIds.has(id)) candidates.delete(id);
       const textSignature = chatTextSignatures.get(chat) ?? chatTextSignature(chat, rows);
-      chats.set(chat, { contextKey, rowIds: currentIds, rowTops: nextRowTops, seen, seenUserMessages, seenCompactions, seenWorkedFooters, pending: candidates, running, completedFooterPendingUntil, scrollTop: currentScrollTop, compensatedScrollTop, pendingBottomUntil, userScrolledUp, maxScrollTop, scrollHeight: currentScrollHeight, clientHeight: currentClientHeight, clientWidth: currentClientWidth, footer, footerTop, stream, handoff, handoffQuietUntil, hydrationQuietUntil, reflowQuietUntil, textSignature, lastUserEntranceAt, lastUserEntranceDelayMs, lastUserEntranceOffsetY });
+      chats.set(chat, { contextKey, rowIds: currentIds, rowTops: nextRowTops, seen, seenUserMessages, seenCompactions, seenWorkedFooters, pending: candidates, running, completedFooterPendingUntil, scrollTop: currentScrollTop, compensatedScrollTop, pendingBottomUntil, userScrolledUp, maxScrollTop, scrollHeight: currentScrollHeight, clientHeight: currentClientHeight, clientWidth: currentClientWidth, footer, footerTop, stream, handoff, handoffQuietUntil, hydrationQuietUntil, reflowQuietUntil, textSignature, lastUserEntranceAt, userEntranceRows });
     }
     syncChatImages(activeChats, allow);
     syncChatPrompts(activeChats, allow);
@@ -4586,7 +4679,7 @@ function installWebMotion(): () => void {
         target.closest(CHAT) ||
         ((structural || chatVisibilityChanged) && target.querySelector(CHAT)) ||
         chatVisibilityChanged ||
-        (structural && (inComposerArea(target) || Boolean(target.querySelector('[data-testid="message-input-root"]'))))
+        (structural && (inComposerArea(target) || Boolean(target.querySelector(COMPOSER_INPUT))))
       ) {
         if (meaningful || textual || chatVisibilityChanged) {
           refreshChatNow = true;
@@ -4780,10 +4873,11 @@ function installWebMotion(): () => void {
     quietUntil = Date.now() + 250;
     pending = null; treeTarget = null; stopAll();
   };
-  const onReduce = () => { edgePeek?.refresh(); updateMotionFlags(); if (reduceMotion.matches) { pending = null; stopAll(); stopOutlineRails(); removeTitleCovers(); refreshAmbient(false); } };
+  const onReduce = () => { edgePeek?.refresh(); updateMotionFlags(); if (reduceMotion.matches) { pending = null; recentQueuedPillExits.length = 0; stopAll(); stopOutlineRails(); removeTitleCovers(); refreshAmbient(false); } };
   const unsubscribe = subscribePreferences(() => {
     try { window.localStorage.setItem(PREF_KEY, JSON.stringify(getPreferences())); } catch { /* optional persistence */ }
     edgePeek?.refresh();
+    recentQueuedPillExits.length = 0;
     pending = null; stopAll(); stopOutlineRails(); removeTitleCovers(); updateMotionFlags(); refreshAmbient(false);
   });
   // RN Pressable / gesture handlers may commit on pointerup, before the DOM
@@ -4819,6 +4913,7 @@ function installWebMotion(): () => void {
     // Exit copies are unnecessary while no motion is presented. Release
     // their detached DOM and rebuild clean baselines on return.
     workspaceLists.clear(); tabRows.clear(); floating.clear(); paneBaseline.clear(); paneTransition = null;
+    composerPills.clear(); recentQueuedPillExits.length = 0;
     for (const rise of contentRises) rise.cancel();
     for (const [chatEl, timer] of hydrationTimers) {
       window.clearTimeout(timer);
@@ -4931,7 +5026,7 @@ function installWebMotion(): () => void {
     hydrationTimers.clear();
     visibleChats.clear();
     composerPills.clear();
-    recentComposerPillExits.length = 0;
+    recentQueuedPillExits.length = 0;
     workspaceLists.clear(); tabRows.clear(); floating.clear(); paneBaseline.clear(); fileIcons.clear(); toolIcons.clear(); toolShimmers.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); agentStates.clear();
     workspaceMeta.clear(); workspaceTitleBaseline.clear(); removeTitleCovers(); titleReveals.clear(); titleRevealKeys.clear(); shortcutBadges.clear(); outlineRails.clear();
     pending = null; treeTarget = null; stopAll(); stopOutlineRails();

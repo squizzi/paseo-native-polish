@@ -2,6 +2,9 @@
 
 ## 0.5.2 · 2026-11-25
 
+- Keep queued messages easing into chat when Paseo sends them alongside the previous turn's completion.
+- Keep chat messages still after their entrance settles. If Paseo confirms a pending message during its entrance, the confirmed row continues from the same point.
+- Keep chat at its real scroll bottom when the composer queue clears, so the message entrance does not appear to play again as the viewport snaps back.
 - Animate messages queued in the composer. A message, attachment or track pill (diff stat, imported agent, parent agent) eases up as it is added, and queued items shift smoothly when another is added above or removed. When a queued message is sent, the new chat row rises from the pill's position instead of the generic entrance and skips the usual footer slide-down wait, so the send reads as the pill moving into the conversation. It uses the messages motion setting and respects Reduce Motion.
 
 ## 0.5.1 · 2026-11-25
